@@ -8,7 +8,9 @@ Trapped in total darkness, you can only see walls, fuses, and the creature stalk
 ## How to Play
 **Play in your browser:** https://08goldengirl13-cmd.github.io/last_signal/
 
-You need a computer with a keyboard (no touch controls yet). Headphones recommended.
+Works on computers and phones (hold the phone sideways). Headphones recommended.
+
+**On a phone:** drag the left circle to move (a gentle push sneaks). Hold SPRINT, tap PING, or tap DECOY and then tap the map.
 
 ## The Story
 A former worker is trapped on the 20th floor of an unfinished tower. Ride the service elevator down, one floor at a time. Every attempt builds a new layout, and each floor is harder than the last.
