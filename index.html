@@ -176,6 +176,17 @@
       transition: opacity 0.25s ease;
     }
 
+    .badge.hidden, .primary-btn.hidden {
+      display: none;
+    }
+
+    #introCanvas { position: absolute; inset: 0; z-index: -1; cursor: default; display: none; }
+    #overlay-start.story { justify-content: flex-end; padding: 0 24px 3%; background: #040608; }
+    #overlay-start.story .title { display: none; }
+    #overlay-start.story .subtitle { max-width: 700px; min-height: 3.4em; margin-bottom: 8px; color: #e2e8f0; font-size: clamp(11px, 2.2vw, 15px); line-height: 1.6; }
+    #overlay-start.story .primary-btn { padding: 6px 20px; font-size: 12px; margin-top: 0 !important; }
+    #overlay-start.story #btn-continue { position: absolute; top: 8px; right: 8px; padding: 3px 10px; font-size: 10px; }
+
     .overlay.hidden {
       opacity: 0;
       pointer-events: none;
@@ -252,6 +263,7 @@
   <div id="app">
     <div class="hud">
       <div class="hud-group">
+        <div class="stat">FLOOR: <strong id="hud-floor">20</strong></div>
         <div class="stat"><span class="dot dot-amber"></span>FUSES: <strong id="hud-fuses">0/3</strong></div>
         <div class="stat"><span class="dot dot-cyan"></span>DECOYS: <strong id="hud-decoys">3</strong></div>
         <span id="hud-mode" class="badge">WALK</span>
@@ -270,13 +282,11 @@
 
       <!-- Start Overlay -->
       <div id="overlay-start" class="overlay">
+        <canvas id="introCanvas" width="864" height="576"></canvas>
         <h1 class="title">LAST SIGNAL</h1>
-        <p class="subtitle">
-          An abandoned construction site swallowed by darkness.<br />
-          Find <strong style="color:#fbbf24">3 fuses</strong> to power the <strong style="color:#10b981">elevator</strong> and escape.<br />
-          Every sound you make reveals the site—and calls the thing waiting in the fog.
-        </p>
-        <button id="btn-start" class="primary-btn">Click to Start</button>
+        <p id="intro-text" class="subtitle">Twenty floors. One way down.</p>
+        <button id="btn-start" class="primary-btn">New Game</button>
+        <button id="btn-continue" class="primary-btn hidden" style="margin-top:10px">Continue</button>
       </div>
 
       <!-- Game Over Overlay -->
@@ -288,7 +298,7 @@
 
       <!-- Victory Overlay -->
       <div id="overlay-win" class="overlay hidden">
-        <h1 class="title emerald">ESCAPED</h1>
+        <h1 id="win-title" class="title emerald">ESCAPED</h1>
         <p id="win-stats" class="subtitle">Elevator powered. You made it out of the fog.</p>
         <button id="btn-play-again" class="primary-btn">Play Again</button>
       </div>
@@ -337,28 +347,111 @@
     };
 
     /* =====================================================================
-     *  LEVEL MAP (24 x 16) — Abandoned Construction Site
-     *  Legend: '#' = wall/pillar, '.' = floor, 'P' = player start,
-     *          'E' = elevator exit, 'F' = fuse, 'W' = monster waypoint
+     *  FLOORS: random layout every attempt, harder on the way down
+     *  '#' wall, '.' floor, 'P' start, 'E' elevator, 'F' fuse, 'W' waypoint
      * ===================================================================== */
-    const RAW_MAP = [
-      "########################",
-      "#P..#.......#..W...#..F#",
-      "#...#..##...#......#...#",
-      "#......##......##......#",
-      "#..##......##..##..##..#",
-      "#..##..W...##......##..#",
-      "#......#...#...##......#",
-      "###..###...#...##..##..#",
-      "#....#.....W.......##..#",
-      "#F...#..##....##.......#",
-      "#....#..##....##..###..#",
-      "#..##...#..W...#...#...#",
-      "#..##...#......#...#..E#",
-      "#.......#..##..#.......#",
-      "#..W....#..F...#...W...#",
-      "########################"
-    ];
+    const TOP_FLOOR = 20;
+    let floor = TOP_FLOOR;
+    let RAW_MAP = [];
+
+    function floorSettings(n) {
+      const d = (TOP_FLOOR - n) / (TOP_FLOOR - 1); // 0 on floor 20, 1 on floor 1
+      return {
+        fuses: n > 15 ? 2 : n > 6 ? 3 : 4,
+        decoys: n > 5 ? 3 : 2,
+        wallShare: 0.12 + 0.18 * d,
+        speed: { patrol: 70 + 25 * d, investigate: 105 + 35 * d, hunt: 140 + 40 * d }
+      };
+    }
+
+    // Walking distance (in tiles) from one tile to every reachable tile
+    function distances(map, sx, sy) {
+      const out = new Map([[sx + "," + sy, 0]]);
+      const queue = [[sx, sy]];
+      for (let i = 0; i < queue.length; i++) {
+        const [x, y] = queue[i];
+        for (const [nx, ny] of [[x + 1, y], [x - 1, y], [x, y + 1], [x, y - 1]]) {
+          const k = nx + "," + ny;
+          if (map[ny][nx] === "#" || out.has(k)) continue;
+          out.set(k, out.get(x + "," + y) + 1);
+          queue.push([nx, ny]);
+        }
+      }
+      return out;
+    }
+
+    function generateFloor(n) {
+      const set = floorSettings(n);
+      const W = CONFIG.cols, H = CONFIG.rows;
+      const rand = k => Math.floor(Math.random() * k);
+      const map = Array.from({ length: H }, (_, y) =>
+        Array.from({ length: W }, (_, x) => (x === 0 || y === 0 || x === W - 1 || y === H - 1) ? "#" : "."));
+
+      const corners = [[1, 1], [W - 2, 1], [1, H - 2], [W - 2, H - 2]];
+      const [px, py] = corners[rand(4)];
+
+      // Add wall pieces, undoing any piece that would cut off part of the floor
+      let open = (W - 2) * (H - 2);
+      const target = Math.floor(open * set.wallShare);
+      let placed = 0;
+      for (let tries = 0; tries < 700 && placed < target; tries++) {
+        let x = 1 + rand(W - 2), y = 1 + rand(H - 2);
+        const [dx, dy] = Math.random() < 0.5 ? [1, 0] : [0, 1];
+        const cells = [];
+        for (let i = 1 + rand(4); i > 0 && x < W - 1 && y < H - 1; i--, x += dx, y += dy) {
+          if (map[y][x] === "." && Math.abs(x - px) + Math.abs(y - py) > 2) { map[y][x] = "#"; cells.push([x, y]); }
+        }
+        if (distances(map, px, py).size !== open - cells.length) {
+          for (const [cx, cy] of cells) map[cy][cx] = ".";
+        } else {
+          open -= cells.length;
+          placed += cells.length;
+        }
+      }
+
+      const reach = distances(map, px, py);
+      const tiles = [...reach].map(([k, d]) => { const [x, y] = k.split(",").map(Number); return { x, y, d }; });
+      const used = [{ x: px, y: py }];
+      // Pick a random free tile that keeps its distance from things already placed
+      function pick(mark, test) {
+        for (let gap = 7; gap >= 0; gap--) {
+          const ok = tiles.filter(t => map[t.y][t.x] === "." && !(t.x === px && t.y === py) && test(t) &&
+            used.every(u => Math.abs(u.x - t.x) + Math.abs(u.y - t.y) >= gap));
+          if (ok.length) {
+            const t = ok[rand(ok.length)];
+            map[t.y][t.x] = mark;
+            used.push(t);
+            return;
+          }
+        }
+      }
+      map[py][px] = "P";
+      const far = Math.max(...tiles.map(t => t.d)) * 0.7;
+      pick("E", t => t.d >= far);
+      for (let i = 0; i < set.fuses; i++) pick("F", t => t.d >= 6);
+      pick("W", t => Math.hypot(t.x - px, t.y - py) >= CONFIG.monsterMinSpawnDistTiles);
+      for (let i = 0; i < 5; i++) pick("W", () => true);
+      return map.map(row => row.join(""));
+    }
+
+    function applyFloor() {
+      const set = floorSettings(floor);
+      CONFIG.fusesRequired = set.fuses;
+      CONFIG.maxDecoys = set.decoys;
+      CONFIG.monsterSpeed = set.speed;
+      RAW_MAP = generateFloor(floor);
+    }
+
+    function saveFloor() {
+      try { localStorage.setItem("lastSignalFloor", floor); } catch (e) {}
+    }
+
+    function loadFloor() {
+      try {
+        const n = Number(localStorage.getItem("lastSignalFloor"));
+        if (n >= 1 && n <= TOP_FLOOR) floor = n;
+      } catch (e) {}
+    }
 
     /* =====================================================================
      *  STATE & DOM
@@ -698,6 +791,8 @@
       decoysLeft = CONFIG.maxDecoys;
       graceTimer = CONFIG.startGraceSeconds;
       elapsedTime = 0;
+      applyFloor();
+      decoysLeft = CONFIG.maxDecoys;
       dread = beatPulse = heartTimer = monsterStepTimer = 0;
 
       for (let r = 0; r < CONFIG.rows; r++) {
@@ -927,7 +1022,14 @@
       if (elevator.powered && dist(player.x, player.y, elevator.x, elevator.y) < CONFIG.tileSize * 0.65) {
         gamePhase = "win";
         sfxWin();
-        winStats.textContent = `Escaped in ${elapsedTime.toFixed(1)}s with ${decoysLeft} decoy${decoysLeft === 1 ? "" : "s"} remaining.`;
+        const last = floor === 1;
+        document.getElementById("win-title").textContent = last ? "ESCAPED" : `FLOOR ${floor} CLEARED`;
+        winStats.textContent = last
+          ? "The doors open onto the street. Cold air. Behind you, the tower is silent... for now."
+          : `The elevator drops one floor and dies. ${elapsedTime.toFixed(1)}s. Something followed you down.`;
+        document.getElementById("btn-play-again").textContent = last ? "Play Again" : `Go to Floor ${floor - 1}`;
+        floor = last ? TOP_FLOOR : floor - 1;
+        saveFloor();
         overlayWin.classList.remove("hidden");
       }
     }
@@ -981,7 +1083,9 @@
       if (graceTimer <= 0 && dist(player.x, player.y, monster.x, monster.y) <= CONFIG.catchDistance) {
         gamePhase = "gameover";
         sfxGameOver();
-        overlayGameOver.classList.remove("hidden");
+        sfxScreech();
+        scareStart = performance.now();
+        setTimeout(() => { if (gamePhase === "gameover") overlayGameOver.classList.remove("hidden"); }, 1200);
       }
     }
 
@@ -1072,6 +1176,7 @@
     function updateHUD() {
       hudFuses.textContent = `${fusesCollected}/${CONFIG.fusesRequired}`;
       hudDecoys.textContent = decoysLeft;
+      document.getElementById("hud-floor").textContent = gamePhase === "win" ? Number(document.getElementById("hud-floor").textContent) : floor;
       hudMode.textContent = player.mode.toUpperCase();
       hudMode.className = "badge" + (player.mode === "sprint" ? " danger" : player.mode === "sneak" ? "" : "");
 
@@ -1084,6 +1189,131 @@
 
       if (elevator.powered) hudElevator.classList.remove("hidden");
       else hudElevator.classList.add("hidden");
+    }
+
+    /* =====================================================================
+     *  HORROR ART
+     * ===================================================================== */
+    let scareStart = 0;
+
+    function makeTile(wall) {
+      const c = document.createElement("canvas");
+      c.width = c.height = CONFIG.tileSize;
+      const g = c.getContext("2d"), n = CONFIG.tileSize, rnd = k => Math.random() * k;
+      g.fillStyle = wall ? "#3b414c" : "#10151d";
+      g.fillRect(0, 0, n, n);
+      for (let i = 0; i < 90; i++) {
+        g.fillStyle = Math.random() < 0.5 ? "rgba(0,0,0,0.35)" : "rgba(160,170,185,0.14)";
+        g.fillRect(rnd(n), rnd(n), 1 + rnd(2), 1 + rnd(2));
+      }
+      if (Math.random() < (wall ? 0.8 : 0.25)) { // crack
+        let x = rnd(n), y = 0;
+        g.strokeStyle = "rgba(0,0,0,0.75)"; g.beginPath(); g.moveTo(x, y);
+        while (y < n) { x += rnd(12) - 6; y += 4 + rnd(8); g.lineTo(x, y); }
+        g.stroke();
+      }
+      if (!wall && Math.random() < 0.15) { // old stain
+        g.fillStyle = "rgba(90,8,8,0.55)";
+        for (let i = 0; i < 7; i++) { g.beginPath(); g.arc(n / 2 + rnd(16) - 8, n / 2 + rnd(16) - 8, 1 + rnd(5), 0, 7); g.fill(); }
+      }
+      if (wall) {
+        g.strokeStyle = "rgba(100,255,218,0.2)"; g.strokeRect(0.5, 0.5, n - 1, n - 1);
+        g.fillStyle = "#7c3f1d"; g.fillRect(5, 5, 3, 3); g.fillRect(n - 8, n - 8, 3, 3); // rusty bolts
+      }
+      return c;
+    }
+    const wallArt = Array.from({ length: 4 }, () => makeTile(true));
+    const floorArt = Array.from({ length: 8 }, () => makeTile(false));
+
+    // A thin, many-legged shape that never quite holds still
+    function drawCreature(x, y, t, hunting) {
+      const speed = hunting ? 16 : 6;
+      ctx.lineCap = "round";
+      ctx.strokeStyle = "#8b1e1e";
+      ctx.lineWidth = 2;
+      for (let i = 0; i < 8; i++) {
+        const side = i < 4 ? -1 : 1, k = (i % 4) - 1.5;
+        const step = Math.sin(t * speed + i * 1.7) * 4;
+        ctx.beginPath();
+        ctx.moveTo(x, y + k * 3);
+        ctx.lineTo(x + side * 14, y + k * 9 - 6 + step);
+        ctx.lineTo(x + side * (21 + Math.abs(k) * 2), y + k * 12 + 4 - step);
+        ctx.stroke();
+      }
+      ctx.shadowColor = "#ef4444"; ctx.shadowBlur = 18;
+      ctx.fillStyle = "#120305";
+      ctx.beginPath();
+      for (let i = 0; i <= 14; i++) {
+        const ang = i / 14 * Math.PI * 2, rad = 11 + Math.sin(t * speed + i * 2.3) * 2.5;
+        ctx.lineTo(x + Math.cos(ang) * rad, y + Math.sin(ang) * rad);
+      }
+      ctx.fill();
+      ctx.fillStyle = "#ff3b3b";
+      const blink = Math.sin(t * 1.3) > 0.96 ? 0.6 : 2.4;
+      ctx.beginPath(); ctx.ellipse(x - 4, y - 3, 2.4, blink, 0, 0, 7); ctx.fill();
+      ctx.beginPath(); ctx.ellipse(x + 4, y - 3, 2.4, blink, 0, 0, 7); ctx.fill();
+      ctx.shadowBlur = 0;
+    }
+
+    function drawWorker() {
+      const x = player.x, y = player.y;
+      const lamp = ctx.createRadialGradient(x, y, 4, x, y, 46);
+      lamp.addColorStop(0, "rgba(100,255,218,0.20)");
+      lamp.addColorStop(1, "rgba(100,255,218,0)");
+      ctx.fillStyle = lamp; ctx.fillRect(x - 46, y - 46, 92, 92);
+      ctx.fillStyle = "#1f8f7a"; ctx.beginPath(); ctx.ellipse(x, y, 10, 8, player.angle + Math.PI / 2, 0, 7); ctx.fill();
+      ctx.fillStyle = "#fbbf24"; ctx.beginPath(); ctx.arc(x, y, 6, 0, 7); ctx.fill();
+      ctx.fillStyle = "#fff7d6"; ctx.beginPath(); ctx.arc(x + Math.cos(player.angle) * 6, y + Math.sin(player.angle) * 6, 2, 0, 7); ctx.fill();
+    }
+
+    // Closing darkness and film grain
+    function drawDarkness() {
+      if (debugMode) return;
+      const w = canvas.width, h = canvas.height;
+      const g = ctx.createRadialGradient(player.x, player.y, 90, player.x, player.y, 620);
+      g.addColorStop(0, "rgba(0,0,0,0)");
+      g.addColorStop(1, "rgba(0,0,0,0.55)");
+      ctx.fillStyle = g; ctx.fillRect(0, 0, w, h);
+      for (let i = 0; i < 260; i++) {
+        ctx.fillStyle = `rgba(200,210,220,${Math.random() * 0.09})`;
+        ctx.fillRect(Math.random() * w, Math.random() * h, 2, 2);
+      }
+      if (dread > 0.6 && Math.random() < dread * 0.12) { // signal tears when it is very close
+        ctx.fillStyle = "rgba(239,68,68,0.14)";
+        ctx.fillRect(0, Math.random() * h, w, 2 + Math.random() * 10);
+      }
+    }
+
+    function drawScare() {
+      if (gamePhase !== "gameover") return;
+      const t = Math.max(0, performance.now() - scareStart) / 1000;
+      if (t > 1.3) return;
+      const w = canvas.width, h = canvas.height, grow = 0.5 + Math.min(1, t * 4) * 0.7;
+      ctx.save();
+      ctx.fillStyle = "#000"; ctx.fillRect(0, 0, w, h);
+      ctx.translate(w / 2 + (Math.random() - 0.5) * 24, h / 2 + (Math.random() - 0.5) * 24);
+      ctx.scale(grow, grow);
+      ctx.fillStyle = "#170406"; ctx.beginPath(); ctx.ellipse(0, 0, 210, 260, 0, 0, 7); ctx.fill();
+      ctx.shadowColor = "#ff2a2a"; ctx.shadowBlur = 40; ctx.fillStyle = "#ff3b3b";
+      for (const side of [-1, 1]) { ctx.beginPath(); ctx.ellipse(side * 80, -80, 42, 20, side * 0.35, 0, 7); ctx.fill(); }
+      ctx.shadowBlur = 0; ctx.fillStyle = "#000";
+      for (const side of [-1, 1]) { ctx.beginPath(); ctx.ellipse(side * 80, -80, 6, 18, 0, 0, 7); ctx.fill(); }
+      ctx.beginPath(); ctx.ellipse(0, 85, 125, 105, 0, 0, 7); ctx.fill();
+      ctx.fillStyle = "#d8d2c4";
+      for (let i = 0; i < 9; i++) {
+        const x = -104 + i * 26, edge = 105 * Math.sqrt(1 - (x / 125) ** 2);
+        for (const side of [-1, 1]) {
+          ctx.beginPath(); ctx.moveTo(x - 11, 85 + side * edge); ctx.lineTo(x + 11, 85 + side * edge);
+          ctx.lineTo(x, 85 + side * (edge - 48)); ctx.fill();
+        }
+      }
+      ctx.restore();
+    }
+
+    function sfxScreech() {
+      playTone(1400, 180, 0.9, "sawtooth", 0.3);
+      playTone(1490, 210, 0.9, "square", 0.18);
+      playTone(95, 40, 1.1, "sawtooth", 0.45);
     }
 
     /* =====================================================================
@@ -1102,16 +1332,9 @@
           if (rev <= 0.01) continue;
           const x = c * ts, y = r * ts;
 
-          if (grid[r][c] === "#") {
-            ctx.fillStyle = `rgba(74, 85, 104, ${rev * 0.72})`;
-            ctx.fillRect(x, y, ts, ts);
-            ctx.strokeStyle = `rgba(100, 255, 218, ${rev * 0.25})`;
-            ctx.lineWidth = 1;
-            ctx.strokeRect(x + 0.5, y + 0.5, ts - 1, ts - 1);
-          } else {
-            ctx.fillStyle = `rgba(30, 41, 59, ${rev * 0.22})`;
-            ctx.fillRect(x, y, ts, ts);
-          }
+          ctx.globalAlpha = Math.min(1, rev);
+          ctx.drawImage(grid[r][c] === "#" ? wallArt[(c * 7 + r * 13) % 4] : floorArt[(c * 5 + r * 11) % 8], x, y);
+          ctx.globalAlpha = 1;
         }
       }
 
@@ -1175,29 +1398,14 @@
       if (mRev > 0.02) {
         ctx.save();
         ctx.globalAlpha = mRev;
-        const flicker = 0.85 + Math.sin(performance.now() * 0.03) * 0.15;
-        ctx.beginPath();
-        ctx.arc(monster.x, monster.y, 12 * flicker, 0, Math.PI * 2);
-        ctx.fillStyle = "rgba(239, 68, 68, 0.28)";
-        ctx.fill();
-        ctx.beginPath();
-        ctx.arc(monster.x, monster.y, 8, 0, Math.PI * 2);
-        ctx.fillStyle = "#ef4444";
-        ctx.shadowColor = "#ef4444";
-        ctx.shadowBlur = 16;
-        ctx.fill();
+        drawCreature(monster.x, monster.y, performance.now() / 1000, monster.state === "HUNT");
         ctx.restore();
       }
 
       // 7. Player
-      ctx.save();
-      ctx.beginPath();
-      ctx.arc(player.x, player.y, CONFIG.playerRadius, 0, Math.PI * 2);
-      ctx.fillStyle = "#64ffda";
-      ctx.shadowColor = "#64ffda";
-      ctx.shadowBlur = 10;
-      ctx.fill();
-      ctx.restore();
+      drawWorker();
+
+      drawDarkness();
 
       drawVignette();
 
@@ -1230,6 +1438,8 @@
         ctx.fillText(monster.state, monster.x, monster.y - 18);
         ctx.restore();
       }
+
+      drawScare();
     }
 
     function loop(timestamp) {
@@ -1300,7 +1510,146 @@
       gamePhase = "playing";
     }
 
-    document.getElementById("btn-start").addEventListener("click", startGame);
+    const INTRO = [
+      "You used to work here.",
+      "Then the power died. The stairs collapsed.",
+      "Find the fuses. Ride the elevator down.",
+      "It can't see you. It can hear you."
+    ];
+    const introText = document.getElementById("intro-text");
+    const btnStart = document.getElementById("btn-start");
+    const btnContinue = document.getElementById("btn-continue");
+    let introPage = -1;
+
+    /* ---------- Animated story scenes ---------- */
+    const art = document.getElementById("introCanvas");
+    const a = art.getContext("2d");
+    let sceneStart = 0, typeTimer = 0;
+
+    function box(x, y, w, h, color) { a.fillStyle = color; a.fillRect(x, y, w, h); }
+    function dot(x, y, r, color, glow = 0) {
+      a.save(); a.shadowColor = color; a.shadowBlur = glow; a.fillStyle = color;
+      a.beginPath(); a.arc(x, y, r, 0, Math.PI * 2); a.fill(); a.restore();
+    }
+    function worker(x, y, k = 1) {
+      dot(x, y - 34 * k, 7 * k, "#64ffda", 10);
+      box(x - 6 * k, y - 27 * k, 12 * k, 17 * k, "#64ffda");
+      box(x - 6 * k, y - 10 * k, 4 * k, 10 * k, "#64ffda");
+      box(x + 2 * k, y - 10 * k, 4 * k, 10 * k, "#64ffda");
+      box(x - 9 * k, y - 43 * k, 18 * k, 5 * k, "#fbbf24"); // hard hat
+    }
+
+    // 20-storey unfinished tower; lit(floorIndex) says which floors have power
+    function tower(lit) {
+      box(0, 0, 864, 576, "#070b14");
+      for (let i = 0; i < 60; i++) box((i * 137) % 864, (i * 71) % 260, 2, 2, "rgba(226,232,240,0.45)");
+      dot(120, 80, 28, "#cbd5e1", 30);
+      for (let i = 0; i < 14; i++) box(i * 66, 390 - ((i * 53) % 90), 52, 190, "#0c1220");
+      box(322, 40, 220, 370, "#141b2b");
+      for (let f = 0; f < 20; f++) {
+        const y = 392 - f * 18;
+        for (let w = 0; w < 8; w++) box(334 + w * 26, y, 16, 10, lit(f) ? "#fbbf24" : "#05070c");
+      }
+      box(600, 20, 8, 390, "#334155"); box(470, 20, 190, 7, "#334155"); box(500, 27, 2, 40, "#64748b"); // crane
+      box(0, 410, 864, 166, "#05070a");
+    }
+
+    const SCENES = [
+      t => { // the worker walks up to the lit tower
+        tower(f => (f * 7) % 5 !== 0);
+        worker(120 + Math.min(1, t / 5) * 190, 412);
+      },
+      t => { // power dies floor by floor, the stairs collapse
+        const shake = t > 1.6 && t < 3 ? Math.sin(t * 90) * 5 : 0;
+        a.save(); a.translate(shake, shake / 2);
+        tower(f => f === 19 ? Math.sin(t * 17) > 0.2 : f * 0.11 > t - 0.6);
+        if (t > 1.6) for (let i = 0; i < 26; i++) {
+          const y = 60 + (t - 1.6) * (90 + (i * 37) % 160) + (i * 23) % 70;
+          if (y < 410) box(350 + (i * 61) % 170, y, 6 + i % 9, 5 + i % 6, "#64748b");
+        }
+        a.restore();
+      },
+      t => { // the dead elevator and its empty fuse box
+        box(0, 0, 864, 576, "#06080d");
+        box(130, 30, 250, 390, "#1b2436"); box(148, 48, 214, 372, "#02040a");
+        const gap = 8 + Math.max(0, Math.sin(t * 1.4)) * 26;
+        box(148, 48, 107 - gap, 372, "#2b3650"); box(255 + gap, 48, 107 - gap, 372, "#2b3650");
+        box(215, 8, 80, 18, "#000"); a.fillStyle = "#ef4444"; a.font = "bold 16px monospace";
+        a.textAlign = "center"; a.fillText("20", 255, 23);
+        box(500, 120, 250, 200, "#202a3d"); box(512, 132, 226, 176, "#0b101a");
+        for (let i = 0; i < 3; i++) {
+          box(535 + i * 68, 165, 42, 100, "#000");
+          if (Math.sin(t * 4 - i * 1.3) > 0) dot(556 + i * 68, 290, 6, "#fbbf24", 14);
+        }
+        if (Math.random() < 0.08) for (let i = 0; i < 9; i++)
+          box(520 + Math.random() * 210, 140 + Math.random() * 160, 3, 3, "#fde68a");
+        worker(440, 420, 1.8);
+      },
+      t => { // sound shows you the dark, and shows it where you are
+        box(0, 0, 864, 576, "#020305");
+        const r = (t * 260) % 620;
+        const seen = d => Math.max(0, 1 - Math.abs(r - d - 40) / 170);
+        for (let i = 0; i < 16; i++) {
+          const x = (i * 211) % 800 + 20, y = (i * 97) % 340 + 30;
+          box(x, y, 44, 44, `rgba(100,116,139,${seen(Math.hypot(x - 230, y - 300)) * 0.8})`);
+        }
+        a.strokeStyle = `rgba(100,255,218,${Math.max(0, 1 - r / 620)})`; a.lineWidth = 3;
+        a.beginPath(); a.arc(230, 300, r, 0, Math.PI * 2); a.stroke();
+        worker(230, 320, 1.4);
+        const x = 700 - Math.min(230, Math.max(0, t - 2) * 45);
+        const eyes = t < 2 ? 0 : Math.min(1, (t - 2) / 2);
+        a.globalAlpha = eyes;
+        dot(x, 260, 75, "rgba(60,0,0,0.55)", 40);
+        dot(x - 20, 240, 7, "#ef4444", 25); dot(x + 20, 240, 7, "#ef4444", 25);
+        a.globalAlpha = 1;
+      }
+    ];
+
+    const SCENE_SOUNDS = [
+      () => playTone(90, 85, 2.5, "sine", 0.18),
+      () => { playTone(420, 35, 1.6, "sawtooth", 0.22); setTimeout(() => playTone(75, 30, 1.4, "square", 0.3), 1500); },
+      () => { sfxDecoyClink(); setTimeout(sfxElevatorPower, 900); },
+      () => { sfxPing(); setTimeout(() => playSample(buffers.heart, 1.6), 2200); setTimeout(() => playSample(buffers.heart, 1.9), 3100); setTimeout(sfxMonsterHunt, 4000); }
+    ];
+
+    function drawScene(now) {
+      if (gamePhase !== "start" || introPage < 0) return;
+      const t = Math.max(0, now - sceneStart) / 1000; // never negative
+      a.clearRect(0, 0, 864, 576);
+      SCENES[introPage](t);
+      const shade = a.createLinearGradient(0, 370, 0, 576);
+      shade.addColorStop(0, "rgba(4,6,8,0)"); shade.addColorStop(0.4, "rgba(4,6,8,0.92)");
+      a.fillStyle = shade; a.fillRect(0, 370, 864, 206);
+      if (t < 0.6) box(0, 0, 864, 576, `rgba(0,0,0,${1 - t / 0.6})`); // fade in
+      requestAnimationFrame(drawScene);
+    }
+
+    function typeText(text, i = 0) {
+      introText.textContent = text.slice(0, i);
+      if (i < text.length) typeTimer = setTimeout(() => typeText(text, i + 1), 24);
+    }
+
+    function showIntroPage() {
+      const first = introPage === 0;
+      overlayStart.classList.add("story");
+      art.style.display = "block";
+      sceneStart = performance.now();
+      clearTimeout(typeTimer);
+      typeText(INTRO[introPage]);
+      btnStart.textContent = introPage === INTRO.length - 1 ? "Find the fuses" : "Next";
+      btnContinue.textContent = "Skip intro";
+      btnContinue.classList.remove("hidden");
+      SCENE_SOUNDS[introPage]();
+      if (first) requestAnimationFrame(drawScene);
+    }
+
+    btnStart.addEventListener("click", () => {
+      initAudio();
+      if (introPage === -1) { floor = TOP_FLOOR; saveFloor(); }
+      if (introPage < INTRO.length - 1) { introPage++; showIntroPage(); }
+      else startGame();
+    });
+    btnContinue.addEventListener("click", startGame); // "Continue" or "Skip intro"
     document.getElementById("btn-retry").addEventListener("click", startGame);
     document.getElementById("btn-play-again").addEventListener("click", startGame);
     btnRestart.addEventListener("click", startGame);
@@ -1311,6 +1660,11 @@
     });
 
     window.onload = () => {
+      loadFloor();
+      if (floor < TOP_FLOOR) {
+        btnContinue.textContent = `Continue: Floor ${floor}`;
+        btnContinue.classList.remove("hidden");
+      }
       resetGame();
       requestAnimationFrame(loop);
     };
